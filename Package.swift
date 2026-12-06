@@ -1,6 +1,7 @@
 // swift-tools-version:6.0
 // The swift-tools-version declares the minimum version of Swift required to build this package.
 
+import Foundation
 import PackageDescription
 
 let HAVE_COCOATOUCH = "1"
@@ -10,7 +11,57 @@ let USE_STRUCTS = "1"
 let __GCCUNIX__ = "1"
 let __LIBRETRO__ = "0"
 
-let package = Package(
+// MARK: - Engine
+
+// The Bliss engine (libbliss, no Provenance modules) ships as a static
+// XCFramework on this repository's GitHub releases, so app builds link it
+// instead of compiling it. Release archives are built from this same target:
+//   PV_BLISS_BUILD_ENGINE=1  manifest exposes only the engine (Scripts/build_engine.sh)
+//   PV_BLISS_USE_BINARY=release (default once a release is pinned) | 1 (local
+//   build/engine archive) | 0 (compile the engine from source)
+// In binary mode libbliss keeps its headers and Clang module but compiles only
+// a stub; its object code comes from BlissEngine.
+let environment = ProcessInfo.processInfo.environment
+let engineOnly = environment["PV_BLISS_BUILD_ENGINE"] == "1"
+let engineRelease: (tag: String, checksum: String)? = nil
+let engineMode = environment["PV_BLISS_USE_BINARY"] ?? (engineRelease == nil ? "0" : "release")
+
+let binaryEngine: Target?
+switch (engineOnly ? "0" : engineMode, engineRelease) {
+case ("release", let release?):
+    binaryEngine = .binaryTarget(
+        name: "BlissEngine",
+        url: "https://github.com/Provenance-Emu/Bliss-Core/releases/download/\(release.tag)/BlissEngine.xcframework.zip",
+        checksum: release.checksum)
+case ("1", _):
+    binaryEngine = .binaryTarget(name: "BlissEngine", path: "build/engine/BlissEngine.xcframework")
+default:
+    binaryEngine = nil
+}
+let engineBinaryDependency: [Target.Dependency] = binaryEngine.map { [.target(name: $0.name)] } ?? []
+
+@MainActor func engineSources(_ sources: [String], stub: String) -> [String] {
+    binaryEngine == nil ? sources : [stub]
+}
+
+let blissTarget = Target.target(
+    name: "libbliss",
+    dependencies: engineBinaryDependency,
+    sources: engineSources(Sources.libbliss, stub: "engine_link.c"),
+    packageAccess: true,
+    cSettings: [
+        .headerSearchPath("Bliss")
+    ],
+    cxxSettings: [
+
+    ],
+    linkerSettings: [
+        .linkedLibrary("z")
+    ]
+)
+
+// Only one Package may be created: SwiftPM serializes the instance it sees.
+@MainActor func appPackage() -> Package { Package(
     name: "PVCoreBliss",
     platforms: [
         .iOS(.v17),
@@ -47,7 +98,7 @@ let package = Package(
 
         .package(url: "https://github.com/Provenance-Emu/SwiftGenPlugin.git", from: "1.1.3"),
     ],
-    targets: [
+    targets: (binaryEngine.map { [$0] } ?? []) + [
         // MARK: --------- Core -----------
         .target(
             name: "PVCoreBliss",
@@ -108,20 +159,7 @@ let package = Package(
 
         // MARK: --------- libbliss -----------
 
-        .target(
-            name: "libbliss",
-            sources: Sources.libbliss,
-            packageAccess: true,
-            cSettings: [
-                .headerSearchPath("Bliss")
-            ],
-            cxxSettings: [
-
-            ],
-            linkerSettings: [
-                .linkedLibrary("z")
-            ]
-        ),
+        blissTarget,
 
         // MARK: --------- Tests -----------
         
@@ -132,7 +170,18 @@ let package = Package(
     swiftLanguageModes: [.v5, .v6],
     cLanguageStandard: .gnu99,
     cxxLanguageStandard: .gnucxx14
-)
+) }
+
+@MainActor func enginePackage() -> Package { Package(
+    name: "BlissEngine",
+    platforms: [.iOS(.v17), .tvOS(.v17)],
+    products: [.library(name: "BlissEngine", type: .static, targets: [blissTarget.name])],
+    targets: [blissTarget],
+    cLanguageStandard: .gnu99,
+    cxxLanguageStandard: .gnucxx14
+) }
+
+let package = engineOnly ? enginePackage() : appPackage()
 
 enum Sources {
     static let libbliss: [String] = [
